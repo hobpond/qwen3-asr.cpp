@@ -200,6 +200,7 @@ install(FILES
     include/audio_injection.h
     include/forced_aligner.h
     include/qwen3_asr.h
+    include/qwen3_asr_backend.h
     src/audio_encoder.h
     src/gguf_loader.h
     src/mel_spectrogram.h

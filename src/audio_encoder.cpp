@@ -23,7 +23,9 @@ static void compute_sinusoidal_pe(float * pe, int n_ctx, int d_model) {
     }
 }
 
-AudioEncoder::AudioEncoder() = default;
+AudioEncoder::AudioEncoder(asr_backend_preference preference)
+    : backend_preference_(preference) {
+}
 
 AudioEncoder::~AudioEncoder() {
     if (state_.sched) {
@@ -48,20 +50,44 @@ void AudioEncoder::set_n_threads(int n_threads) {
     }
 }
 
+void AudioEncoder::set_backend_preference(asr_backend_preference preference) {
+    backend_preference_ = preference;
+}
+
+bool AudioEncoder::get_backend_memory(size_t * free_bytes, size_t * total_bytes) const {
+    return get_asr_backend_memory(state_.backend_gpu ? state_.backend_gpu : state_.backend_cpu,
+                                  free_bytes, total_bytes);
+}
+
 bool AudioEncoder::load_model(const std::string & model_path) {
-    GGUFLoader loader;
+    std::string backend_error;
+    if (!init_asr_backend(asr_backend_preference::cpu, state_.backend_cpu,
+                          backend_error, "audio encoder")) {
+        error_msg_ = backend_error;
+        return false;
+    }
+    if (backend_preference_ == asr_backend_preference::cuda &&
+        !init_asr_backend(asr_backend_preference::cuda, state_.backend_gpu,
+                          backend_error, "audio encoder")) {
+        error_msg_ = backend_error;
+        return false;
+    }
+
+    ggml_backend_t active_backend = state_.backend_gpu ? state_.backend_gpu : state_.backend_cpu;
+    ggml_backend_dev_t active_device = ggml_backend_get_device(active_backend);
+    backend_name_ = active_device && ggml_backend_dev_name(active_device)
+        ? ggml_backend_dev_name(active_device)
+        : "unknown";
+
+    GGUFLoader loader(backend_preference_);
     if (!loader.load(model_path, model_)) {
         error_msg_ = loader.get_error();
         return false;
     }
-    
-    state_.backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    if (!state_.backend_cpu) {
-        error_msg_ = "Failed to initialize CPU backend";
-        return false;
-    }
 
-    state_.backend_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+    GGML_LOG_INFO("[Qwen3ASR] audio encoder backend: requested=%s active=%s weights_gpu=%s\n",
+        asr_backend_preference_name(backend_preference_), backend_name_.c_str(),
+        weights_on_gpu() ? "yes" : "no");
 
     std::vector<ggml_backend_t> backends;
     std::vector<ggml_backend_buffer_type_t> backend_bufts;

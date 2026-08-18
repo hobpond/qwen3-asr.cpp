@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qwen3asr_win_export.h"
+#include "gguf_loader.h"
 
 #include <ggml.h>
 #include <ggml-backend.h>
@@ -106,9 +107,10 @@ struct text_decoder_state {
 // Text decoder class
 class TextDecoder {
 public:
-    TextDecoder();
+    explicit TextDecoder(asr_backend_preference preference = asr_backend_preference::cpu);
     ~TextDecoder();
     
+    void set_backend_preference(asr_backend_preference preference);
     // Load model from GGUF file
     bool load_model(const std::string & model_path);
     void set_n_threads(int n_threads);
@@ -140,6 +142,10 @@ public:
     [[nodiscard]] const text_decoder_config & get_config() const { return model_.config; }
     
     [[nodiscard]] const std::string & get_error() const { return error_msg_; }
+    [[nodiscard]] const std::string & get_backend_name() const { return backend_name_; }
+    [[nodiscard]] bool is_gpu_backend() const { return asr_backend_is_cuda(state_.backend_gpu); }
+    [[nodiscard]] bool weights_on_gpu() const { return asr_buffer_is_cuda(model_.buffer); }
+    bool get_backend_memory(size_t * free_bytes, size_t * total_bytes) const;
     
     [[nodiscard]] std::string decode_token(int32_t token_id) const;
     
@@ -170,6 +176,8 @@ private:
     
     text_decoder_model model_;
     text_decoder_state state_;
+    asr_backend_preference backend_preference_ = asr_backend_preference::cpu;
+    std::string backend_name_;
     std::string error_msg_;
     std::vector<std::string> vocab_;
     int n_threads_ = 4;
