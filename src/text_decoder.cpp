@@ -1,4 +1,5 @@
 #include "text_decoder.h"
+#include "gguf_loader.h"
 #include "timing.h"
 
 #include <cmath>
@@ -13,7 +14,9 @@
 
 namespace qwen3_asr {
 
-TextDecoder::TextDecoder() = default;
+TextDecoder::TextDecoder(asr_backend_preference preference)
+    : backend_preference_(preference) {
+}
 
 TextDecoder::~TextDecoder() {
     free_kv_cache(state_.cache);
@@ -39,7 +42,35 @@ void TextDecoder::set_n_threads(int n_threads) {
     }
 }
 
+void TextDecoder::set_backend_preference(asr_backend_preference preference) {
+    backend_preference_ = preference;
+}
+
+bool TextDecoder::get_backend_memory(size_t * free_bytes, size_t * total_bytes) const {
+    return get_asr_backend_memory(state_.backend_gpu ? state_.backend_gpu : state_.backend_cpu,
+                                  free_bytes, total_bytes);
+}
+
 bool TextDecoder::load_model(const std::string & model_path) {
+    std::string backend_error;
+    if (!init_asr_backend(asr_backend_preference::cpu, state_.backend_cpu,
+                          backend_error, "text decoder")) {
+        error_msg_ = backend_error;
+        return false;
+    }
+    if (backend_preference_ == asr_backend_preference::cuda &&
+        !init_asr_backend(asr_backend_preference::cuda, state_.backend_gpu,
+                          backend_error, "text decoder")) {
+        error_msg_ = backend_error;
+        return false;
+    }
+
+    ggml_backend_t active_backend = state_.backend_gpu ? state_.backend_gpu : state_.backend_cpu;
+    ggml_backend_dev_t active_device = ggml_backend_get_device(active_backend);
+    backend_name_ = active_device && ggml_backend_dev_name(active_device)
+        ? ggml_backend_dev_name(active_device)
+        : "unknown";
+
     ggml_context * meta_ctx = nullptr;
     gguf_init_params params = {
         /*.no_alloc =*/ true,
@@ -81,13 +112,9 @@ bool TextDecoder::load_model(const std::string & model_path) {
     gguf_free(ctx);
     if (meta_ctx) ggml_free(meta_ctx);
     
-    state_.backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    if (!state_.backend_cpu) {
-        error_msg_ = "Failed to initialize CPU backend";
-        return false;
-    }
-
-    state_.backend_gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+    GGML_LOG_INFO("[Qwen3ASR] text decoder backend: requested=%s active=%s weights_gpu=%s\n",
+        asr_backend_preference_name(backend_preference_), backend_name_.c_str(),
+        weights_on_gpu() ? "yes" : "no");
 
     std::vector<ggml_backend_t> backends;
     std::vector<ggml_backend_buffer_type_t> backend_bufts;
@@ -295,51 +322,43 @@ bool TextDecoder::load_tensor_data(const std::string & path, gguf_context * ctx)
     uint8_t * data_base = static_cast<uint8_t *>(model_.mmap.addr) + data_offset;
     
     const int64_t n_tensors = gguf_get_n_tensors(ctx);
-    size_t max_tensor_size = 0;
-    for (int64_t i = 0; i < n_tensors; ++i) {
-        size_t sz = gguf_get_tensor_size(ctx, i);
-        if (sz > max_tensor_size) max_tensor_size = sz;
-    }
-
-    // Try GPU device buffer (zero-copy on Apple Silicon unified memory)
-    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-    bool use_vram = gpu_dev && getenv("QWEN_USE_VRAM") != nullptr;
-    if (!use_vram && gpu_dev) {
-        const char * dev_name = ggml_backend_dev_name(gpu_dev);
-        if (dev_name && (strstr(dev_name, "CUDA") != nullptr || strstr(dev_name, "cuda") != nullptr)) {
-            use_vram = true;
+    if (backend_preference_ == asr_backend_preference::cuda) {
+        ggml_backend_t backend = nullptr;
+        if (!init_asr_backend(backend_preference_, backend, error_msg_, "text decoder weights")) {
+            unmap_file(model_.mmap);
+            return false;
         }
-    }
-
-    if (use_vram) {
-        ggml_backend_t backend = ggml_backend_dev_init(gpu_dev, nullptr);
         model_.buffer = ggml_backend_alloc_ctx_tensors(model_.ctx, backend);
-        if (model_.buffer) {
-            ggml_backend_buffer_set_usage(model_.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            for (int64_t i = 0; i < n_tensors; ++i) {
-                const char * name = gguf_get_tensor_name(ctx, i);
-                size_t offset = gguf_get_tensor_offset(ctx, i);
-                auto it = model_.tensors.find(name);
-                if (it == model_.tensors.end()) continue;
-                ggml_backend_tensor_set(it->second, data_base + offset, 0, ggml_nbytes(it->second));
-            }
+        if (!model_.buffer) {
+            error_msg_ = "CUDA backend was requested but text decoder weights could not be allocated in GPU memory";
             ggml_backend_free(backend);
-            return true;
+            unmap_file(model_.mmap);
+            return false;
         }
+        ggml_backend_buffer_set_usage(model_.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char * name = gguf_get_tensor_name(ctx, i);
+            size_t offset = gguf_get_tensor_offset(ctx, i);
+            auto it = model_.tensors.find(name);
+            if (it == model_.tensors.end()) continue;
+            ggml_backend_tensor_set(it->second, data_base + offset, 0, ggml_nbytes(it->second));
+        }
+        GGML_LOG_INFO("[Qwen3ASR] text decoder weights: CUDA VRAM buffer device=%s bytes=%zu\n",
+            ggml_backend_dev_name(ggml_backend_get_device(backend)),
+            ggml_backend_buffer_get_size(model_.buffer));
         ggml_backend_free(backend);
+        return true;
     }
 
-    if (gpu_dev) {
-        model_.buffer = ggml_backend_dev_buffer_from_host_ptr(gpu_dev, data_base, total_size, max_tensor_size);
-    }
+    model_.buffer = ggml_backend_cpu_buffer_from_ptr(data_base, total_size);
     if (!model_.buffer) {
-        model_.buffer = ggml_backend_cpu_buffer_from_ptr(data_base, total_size);
-    }
-    if (!model_.buffer) {
-        error_msg_ = "Failed to create buffer from mmap";
+        error_msg_ = "Failed to create CPU buffer from mmap";
         unmap_file(model_.mmap);
         return false;
     }
+    ggml_backend_buffer_set_usage(model_.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    GGML_LOG_INFO("[Qwen3ASR] text decoder weights: CPU mmap buffer bytes=%zu\n",
+        ggml_backend_buffer_get_size(model_.buffer));
 
     for (int64_t i = 0; i < n_tensors; ++i) {
         const char * name = gguf_get_tensor_name(ctx, i);

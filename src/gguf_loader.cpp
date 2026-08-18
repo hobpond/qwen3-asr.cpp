@@ -2,14 +2,139 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cctype>
 #include <fstream>
+#include <string>
 #include <ggml-impl.h>
 
 namespace qwen3_asr {
 
-GGUFLoader::GGUFLoader() = default;
+namespace {
+
+bool device_name_contains_cuda(const char * name) {
+    if (!name) return false;
+    for (const char * cursor = name; *cursor != '\0'; ++cursor) {
+        if (cursor[1] == '\0' || cursor[2] == '\0' || cursor[3] == '\0') break;
+        if (std::toupper(static_cast<unsigned char>(cursor[0])) == 'C' &&
+            std::toupper(static_cast<unsigned char>(cursor[1])) == 'U' &&
+            std::toupper(static_cast<unsigned char>(cursor[2])) == 'D' &&
+            std::toupper(static_cast<unsigned char>(cursor[3])) == 'A') {
+            return true;
+        }
+    }
+    return false;
+}
+
+ggml_backend_dev_t get_asr_backend_device(asr_backend_preference preference,
+                                          std::string & error_msg,
+                                          const char * component_name) {
+    const char * component = component_name ? component_name : "component";
+    ggml_backend_dev_t device = nullptr;
+
+    switch (preference) {
+        case asr_backend_preference::cpu:
+            device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (!device) {
+                error_msg = "CPU backend could not be initialized for " + std::string(component);
+            }
+            return device;
+        case asr_backend_preference::cuda:
+            device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            if (!device) {
+                error_msg = "CUDA backend was requested but no GPU device is available for " +
+                    std::string(component);
+                return nullptr;
+            }
+            if (!device_name_contains_cuda(ggml_backend_dev_name(device))) {
+                error_msg = "CUDA backend was requested but the selected GPU device is '" +
+                    std::string(ggml_backend_dev_name(device) ? ggml_backend_dev_name(device) : "unknown") +
+                    "' for " + std::string(component);
+                return nullptr;
+            }
+            return device;
+    }
+
+    error_msg = "Unknown ASR backend preference for " + std::string(component);
+    return nullptr;
+}
+
+} // namespace
+
+GGUFLoader::GGUFLoader(asr_backend_preference preference)
+    : backend_preference_(preference) {
+}
 
 GGUFLoader::~GGUFLoader() = default;
+
+const char * asr_backend_preference_name(asr_backend_preference preference) {
+    switch (preference) {
+        case asr_backend_preference::cpu: return "CPU";
+        case asr_backend_preference::cuda: return "CUDA";
+    }
+    return "unknown";
+}
+
+bool init_asr_backend(asr_backend_preference preference, ggml_backend_t & backend,
+                      std::string & error_msg, const char * component_name) {
+    backend = nullptr;
+    error_msg.clear();
+
+    ggml_backend_dev_t device = get_asr_backend_device(preference, error_msg, component_name);
+    if (!device) return false;
+
+    backend = ggml_backend_dev_init(device, nullptr);
+    if (!backend) {
+        const char * name = ggml_backend_dev_name(device);
+        if (preference == asr_backend_preference::cuda) {
+            error_msg = "CUDA backend was requested but could not be initialized for " +
+                std::string(component_name ? component_name : "component") +
+                " (device=" + (name ? name : "unknown") + ")";
+        } else {
+            error_msg = "CPU backend could not be initialized for " +
+                std::string(component_name ? component_name : "component");
+        }
+        return false;
+    }
+
+    ggml_backend_dev_t actual_device = ggml_backend_get_device(backend);
+    if (!actual_device ||
+        (preference == asr_backend_preference::cuda &&
+         !device_name_contains_cuda(ggml_backend_dev_name(actual_device)))) {
+        if (preference == asr_backend_preference::cuda) {
+            error_msg = "CUDA backend was requested but initialization returned a non-CUDA device for " +
+                std::string(component_name ? component_name : "component");
+        } else {
+            error_msg = "CPU backend initialization returned no device for " +
+                std::string(component_name ? component_name : "component");
+        }
+        ggml_backend_free(backend);
+        backend = nullptr;
+        return false;
+    }
+
+    return true;
+}
+
+bool asr_backend_is_cuda(ggml_backend_t backend) {
+    if (!backend) return false;
+    ggml_backend_dev_t device = ggml_backend_get_device(backend);
+    return device && device_name_contains_cuda(ggml_backend_dev_name(device));
+}
+
+bool asr_buffer_is_cuda(ggml_backend_buffer_t buffer) {
+    if (!buffer) return false;
+    ggml_backend_buffer_type_t type = ggml_backend_buffer_get_type(buffer);
+    ggml_backend_dev_t device = type ? ggml_backend_buft_get_device(type) : nullptr;
+    return device && device_name_contains_cuda(ggml_backend_dev_name(device));
+}
+
+bool get_asr_backend_memory(ggml_backend_t backend, size_t * free_bytes, size_t * total_bytes) {
+    if (!free_bytes || !total_bytes || !backend) return false;
+    ggml_backend_dev_t device = ggml_backend_get_device(backend);
+    if (!device) return false;
+    ggml_backend_dev_memory(device, free_bytes, total_bytes);
+    return *total_bytes > 0;
+}
 
 bool GGUFLoader::load(const std::string & path, audio_encoder_model & model) {
     ggml_context * meta_ctx = nullptr;
@@ -35,6 +160,31 @@ bool GGUFLoader::load(const std::string & path, audio_encoder_model & model) {
 }
 
 bool GGUFLoader::parse_hparams(gguf_context * ctx, audio_encoder_model & model) {
+    // These keys are emitted by the converter used by this in-process ASR
+    // implementation.  Falling back to guessed dimensions can construct an
+    // invalid GGML graph and turn a bad model into a process-level crash.
+    const char * required_keys[] = {
+        "qwen3-asr.audio.encoder.layer_count",
+        "qwen3-asr.audio.encoder.embedding_length",
+        "qwen3-asr.audio.encoder.attention.head_count",
+        "qwen3-asr.audio.encoder.feed_forward_length",
+        "qwen3-asr.audio.conv_channels",
+        "qwen3-asr.audio.num_mel_bins",
+        "qwen3-asr.embedding_length",
+        "qwen3-asr.block_count",
+        "qwen3-asr.attention.head_count",
+        "qwen3-asr.attention.head_count_kv",
+        "qwen3-asr.feed_forward_length"
+    };
+    for (const char * key : required_keys) {
+        if (gguf_find_key(ctx, key) < 0) {
+            error_msg_ = "Unsupported Qwen3-ASR GGUF: missing required metadata key '" +
+                std::string(key) + "'. Use a model converted with the bundled Qwen3-ASR converter.";
+            GGML_LOG_ERROR("GGUFLoader::parse_hparams(): %s\n", error_msg_.c_str());
+            return false;
+        }
+    }
+
     auto get_u32 = [&](const char * key, int32_t default_val) -> int32_t {
         int64_t idx = gguf_find_key(ctx, key);
         if (idx < 0) {
@@ -255,53 +405,44 @@ bool GGUFLoader::load_tensor_data(const std::string & path, gguf_context * ctx,
     const size_t total_size = model.mmap.size - data_offset;
     uint8_t * data_base = static_cast<uint8_t *>(model.mmap.addr) + data_offset;
     
-    // Find largest tensor for max_tensor_size hint
     const int64_t n_tensors = gguf_get_n_tensors(ctx);
-    size_t max_tensor_size = 0;
-    for (int64_t i = 0; i < n_tensors; ++i) {
-        size_t sz = gguf_get_tensor_size(ctx, i);
-        if (sz > max_tensor_size) max_tensor_size = sz;
-    }
-
-    // Try GPU device buffer (zero-copy on Apple Silicon unified memory)
-    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-    bool use_vram = gpu_dev && getenv("QWEN_USE_VRAM") != nullptr;
-    if (!use_vram && gpu_dev) {
-        const char * dev_name = ggml_backend_dev_name(gpu_dev);
-        if (dev_name && (strstr(dev_name, "CUDA") != nullptr || strstr(dev_name, "cuda") != nullptr)) {
-            use_vram = true;
+    if (backend_preference_ == asr_backend_preference::cuda) {
+        ggml_backend_t backend = nullptr;
+        if (!init_asr_backend(backend_preference_, backend, error_msg_, "audio encoder weights")) {
+            unmap_file(model.mmap);
+            return false;
         }
-    }
-
-    if (use_vram) {
-        ggml_backend_t backend = ggml_backend_dev_init(gpu_dev, nullptr);
         model.buffer = ggml_backend_alloc_ctx_tensors(model.ctx, backend);
-        if (model.buffer) {
-            ggml_backend_buffer_set_usage(model.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            for (int64_t i = 0; i < n_tensors; ++i) {
-                const char * name = gguf_get_tensor_name(ctx, i);
-                size_t offset = gguf_get_tensor_offset(ctx, i);
-                auto it = model.tensors.find(name);
-                if (it == model.tensors.end()) continue;
-                ggml_backend_tensor_set(it->second, data_base + offset, 0, ggml_nbytes(it->second));
-            }
+        if (!model.buffer) {
+            error_msg_ = "CUDA backend was requested but audio encoder weights could not be allocated in GPU memory";
             ggml_backend_free(backend);
-            return true;
+            unmap_file(model.mmap);
+            return false;
         }
+        ggml_backend_buffer_set_usage(model.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char * name = gguf_get_tensor_name(ctx, i);
+            size_t offset = gguf_get_tensor_offset(ctx, i);
+            auto it = model.tensors.find(name);
+            if (it == model.tensors.end()) continue;
+            ggml_backend_tensor_set(it->second, data_base + offset, 0, ggml_nbytes(it->second));
+        }
+        GGML_LOG_INFO("[Qwen3ASR] audio encoder weights: CUDA VRAM buffer device=%s bytes=%zu\n",
+            ggml_backend_dev_name(ggml_backend_get_device(backend)),
+            ggml_backend_buffer_get_size(model.buffer));
         ggml_backend_free(backend);
+        return true;
     }
 
-    if (gpu_dev) {
-        model.buffer = ggml_backend_dev_buffer_from_host_ptr(gpu_dev, data_base, total_size, max_tensor_size);
-    }
+    model.buffer = ggml_backend_cpu_buffer_from_ptr(data_base, total_size);
     if (!model.buffer) {
-        model.buffer = ggml_backend_cpu_buffer_from_ptr(data_base, total_size);
-    }
-    if (!model.buffer) {
-        error_msg_ = "Failed to create buffer from mmap";
+        error_msg_ = "Failed to create CPU buffer from mmap";
         unmap_file(model.mmap);
         return false;
     }
+    ggml_backend_buffer_set_usage(model.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    GGML_LOG_INFO("[Qwen3ASR] audio encoder weights: CPU mmap buffer bytes=%zu\n",
+        ggml_backend_buffer_get_size(model.buffer));
 
     for (int64_t i = 0; i < n_tensors; ++i) {
         const char * name = gguf_get_tensor_name(ctx, i);

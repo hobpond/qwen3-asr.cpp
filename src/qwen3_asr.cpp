@@ -16,21 +16,70 @@ static int64_t get_time_ms() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-Qwen3ASR::Qwen3ASR() = default;
+Qwen3ASR::Qwen3ASR(asr_backend_preference preference)
+    : encoder_(preference),
+      decoder_(preference),
+      backend_preference_(preference) {
+}
 Qwen3ASR::~Qwen3ASR() = default;
+
+bool Qwen3ASR::get_backend_memory(size_t * free_bytes, size_t * total_bytes) const {
+    return encoder_.get_backend_memory(free_bytes, total_bytes);
+}
 
 bool Qwen3ASR::load_model(const std::string & model_path) {
     int64_t t_start = get_time_ms();
+    model_loaded_ = false;
+    error_msg_.clear();
+    backend_name_.clear();
+    gpu_active_ = false;
+    encoder_weights_on_gpu_ = false;
+    decoder_weights_on_gpu_ = false;
+    GGML_LOG_INFO("[Qwen3ASR] load start: %s, requested_backend=%s\n",
+        model_path.c_str(), asr_backend_preference_name(backend_preference_));
     
     if (!encoder_.load_model(model_path)) {
         error_msg_ = "Failed to load audio encoder: " + encoder_.get_error();
         return false;
     }
+    GGML_LOG_INFO("[Qwen3ASR] audio encoder loaded: backend=%s weights_gpu=%s\n",
+        encoder_.get_backend_name().c_str(), encoder_.weights_on_gpu() ? "yes" : "no");
 
     if (!decoder_.load_model(model_path)) {
         error_msg_ = "Failed to load text decoder: " + decoder_.get_error();
         return false;
     }
+    GGML_LOG_INFO("[Qwen3ASR] text decoder loaded: backend=%s weights_gpu=%s\n",
+        decoder_.get_backend_name().c_str(), decoder_.weights_on_gpu() ? "yes" : "no");
+
+    if (encoder_.get_backend_name() != decoder_.get_backend_name()) {
+        error_msg_ = "ASR encoder and decoder selected different backends (encoder=" +
+            encoder_.get_backend_name() + ", decoder=" + decoder_.get_backend_name() + ")";
+        return false;
+    }
+    if (encoder_.weights_on_gpu() != decoder_.weights_on_gpu()) {
+        error_msg_ = "ASR encoder and decoder weight placement is inconsistent";
+        return false;
+    }
+
+    backend_name_ = encoder_.get_backend_name();
+    gpu_active_ = encoder_.is_gpu_backend() && decoder_.is_gpu_backend();
+    encoder_weights_on_gpu_ = encoder_.weights_on_gpu();
+    decoder_weights_on_gpu_ = decoder_.weights_on_gpu();
+    if (backend_preference_ == asr_backend_preference::cuda &&
+        (!gpu_active_ || !encoder_weights_on_gpu_ || !decoder_weights_on_gpu_)) {
+        error_msg_ = "CUDA backend was requested but ASR weights or execution backend is not on CUDA";
+        return false;
+    }
+
+    size_t memory_free = 0;
+    size_t memory_total = 0;
+    const bool has_memory = get_backend_memory(&memory_free, &memory_total);
+    GGML_LOG_INFO("[Qwen3ASR] load evidence: backend=%s gpu_active=%s encoder_weights_gpu=%s "
+                  "decoder_weights_gpu=%s memory_free=%zu memory_total=%zu\n",
+        backend_name_.c_str(), gpu_active_ ? "yes" : "no",
+        encoder_weights_on_gpu_ ? "yes" : "no", decoder_weights_on_gpu_ ? "yes" : "no",
+        has_memory ? memory_free : 0, has_memory ? memory_total : 0);
 
     generate_mel_filters(mel_filters_, QWEN_N_MELS, QWEN_N_FFT, QWEN_SAMPLE_RATE);
 
@@ -82,6 +131,14 @@ transcribe_result Qwen3ASR::transcribe_internal(const float * samples, int n_sam
                                                  const transcribe_params & params) {
     transcribe_result result;
     int64_t t_total_start = get_time_ms();
+    size_t memory_free = 0;
+    size_t memory_total = 0;
+    const bool has_memory = get_backend_memory(&memory_free, &memory_total);
+    GGML_LOG_INFO("[Qwen3ASR] transcribe start: samples=%d threads=%d backend=%s gpu_active=%s "
+                  "encoder_weights_gpu=%s decoder_weights_gpu=%s memory_free=%zu memory_total=%zu\n",
+        n_samples, params.n_threads, backend_name_.c_str(), gpu_active_ ? "yes" : "no",
+        encoder_weights_on_gpu_ ? "yes" : "no", decoder_weights_on_gpu_ ? "yes" : "no",
+        has_memory ? memory_free : 0, has_memory ? memory_total : 0);
 
     encoder_.set_n_threads(params.n_threads);
     decoder_.set_n_threads(params.n_threads);
@@ -95,6 +152,7 @@ transcribe_result Qwen3ASR::transcribe_internal(const float * samples, int n_sam
             return result;
         }
     }
+    GGML_LOG_INFO("[Qwen3ASR] mel complete: mel=%d frames=%d\n", mel.n_mel, mel.n_len);
     result.t_mel_ms = get_time_ms() - t_mel_start;
     
     if (params.print_progress) {
@@ -110,6 +168,7 @@ transcribe_result Qwen3ASR::transcribe_internal(const float * samples, int n_sam
             return result;
         }
     }
+    GGML_LOG_INFO("[Qwen3ASR] audio encode complete: features=%zu\n", audio_features.size());
     result.t_encode_ms = get_time_ms() - t_encode_start;
     
     const auto & text_hparams = encoder_.get_text_hparams();
@@ -120,6 +179,8 @@ transcribe_result Qwen3ASR::transcribe_internal(const float * samples, int n_sam
     }
     
     std::vector<int32_t> input_tokens = build_input_tokens(n_audio_frames, params.language);
+    GGML_LOG_INFO("[Qwen3ASR] decoder graph input: audio_frames=%d tokens=%zu\n",
+        n_audio_frames, input_tokens.size());
     
     if (params.print_progress) {
         GGML_LOG_INFO("%s: Input tokens: %zu\n", __func__, input_tokens.size());
@@ -131,6 +192,7 @@ transcribe_result Qwen3ASR::transcribe_internal(const float * samples, int n_sam
         result.error_msg = "Decoding failed: " + error_msg_;
         return result;
     }
+    GGML_LOG_INFO("[Qwen3ASR] decode complete: output_tokens=%zu\n", output_tokens.size());
     result.t_decode_ms = get_time_ms() - t_decode_start;
     
     result.tokens = output_tokens;

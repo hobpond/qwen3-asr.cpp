@@ -1,12 +1,14 @@
 #pragma once
 
 #include "qwen3asr_win_export.h"
+#include "qwen3_asr_backend.h"
 
 #include <ggml.h>
 #include <ggml-backend.h>
 #include <gguf.h>
 #include "platform_mmap.h"
 #include <string>
+#include <cstddef>
 #include <map>
 #include <vector>
 #include <memory>
@@ -105,7 +107,7 @@ struct audio_encoder_model {
 // GGUF model loader class
 class GGUFLoader {
 public:
-    GGUFLoader();
+    explicit GGUFLoader(asr_backend_preference preference = asr_backend_preference::cpu);
     ~GGUFLoader();
     
     // Load model from GGUF file
@@ -124,9 +126,21 @@ private:
     // Load tensor data from file
     bool load_tensor_data(const std::string & path, gguf_context * ctx,
                           audio_encoder_model & model);
-    
+
+    asr_backend_preference backend_preference_ = asr_backend_preference::cpu;
     std::string error_msg_;
 };
+
+const char * asr_backend_preference_name(asr_backend_preference preference);
+
+// Initialize the exact backend requested by ASR.  CUDA never falls back to
+// CPU here: callers use the error text to fail closed during model loading.
+bool init_asr_backend(asr_backend_preference preference, ggml_backend_t & backend,
+                      std::string & error_msg, const char * component_name);
+
+bool asr_backend_is_cuda(ggml_backend_t backend);
+bool asr_buffer_is_cuda(ggml_backend_buffer_t buffer);
+bool get_asr_backend_memory(ggml_backend_t backend, size_t * free_bytes, size_t * total_bytes);
 
 // Free model resources
 void free_model(audio_encoder_model & model);

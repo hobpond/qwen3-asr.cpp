@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qwen3asr_win_export.h"
+#include "qwen3_asr_backend.h"
 
 #include "mel_spectrogram.h"
 #include "audio_encoder.h"
@@ -9,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <cstddef>
 
 namespace qwen3_asr {
 
@@ -52,7 +54,7 @@ using progress_callback_t = std::function<void(int tokens_generated, int max_tok
 // Main ASR class that orchestrates the full pipeline
 class Qwen3ASR {
 public:
-    Qwen3ASR();
+    explicit Qwen3ASR(asr_backend_preference preference = asr_backend_preference::cpu);
     ~Qwen3ASR();
     
     // Load model from GGUF file
@@ -81,6 +83,15 @@ public:
     
     // Get model config
     const text_decoder_config & get_config() const { return decoder_.get_config(); }
+
+    // Backend selection and load/runtime evidence.  These values describe the
+    // native ASR instance, not the process-wide TTS backend preference.
+    asr_backend_preference get_backend_preference() const { return backend_preference_; }
+    const std::string & get_backend_name() const { return backend_name_; }
+    bool is_gpu_backend() const { return gpu_active_; }
+    bool encoder_weights_on_gpu() const { return encoder_weights_on_gpu_; }
+    bool decoder_weights_on_gpu() const { return decoder_weights_on_gpu_; }
+    bool get_backend_memory(size_t * free_bytes, size_t * total_bytes) const;
     
 private:
     // Internal transcription implementation
@@ -107,6 +118,11 @@ private:
     MelFilters mel_filters_;
     
     // State
+    asr_backend_preference backend_preference_ = asr_backend_preference::cpu;
+    std::string backend_name_;
+    bool gpu_active_ = false;
+    bool encoder_weights_on_gpu_ = false;
+    bool decoder_weights_on_gpu_ = false;
     bool model_loaded_ = false;
     std::string error_msg_;
     progress_callback_t progress_callback_;
